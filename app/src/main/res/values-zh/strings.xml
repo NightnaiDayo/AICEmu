@@ -20,6 +20,17 @@
     <string name="Pmmtool_work_true">Pmmtool 运行中！</string>
     <string name="Pmmtool_work_false">Pmmtool 炸了...</string>
     <string name="Pmmtool_work_hook_failed">Hook 失败了...</string>
+    <string name="Pmmtool_status_checking">正在检查原生 Hook…</string>
+    <string name="Pmmtool_restarting_nfc">正在保存设置并重启 NFC…</string>
+    <string name="Pmmtool_hook_disabled">Hook 已安装；PMm 修改目前关闭</string>
+    <string name="Pmmtool_hook_no_field">Hook 已安装；目前观测到的 TLV 没有 PMm 栏位</string>
+    <string name="Pmmtool_hook_waiting">Hook 已安装；等待 PMm 配置</string>
+    <string name="Pmmtool_symbol_waiting">原生库已载入；等待 NFC 函式</string>
+    <string name="Pmmtool_no_logs">没有原生 Hook 日志；检查 Vector scope 后重启 NFC</string>
+    <string name="Pmmtool_native_load_failed">Xposed 已执行，但 libpmm.so 载入失败；查看 Xposed 日志</string>
+    <string name="Pmmtool_native_log_missing">NFC 启动 Hook 已执行，但没有 JNI_OnLoad 日志</string>
+    <string name="Pmmtool_restart_nfc">Xposed Hook 已安装；重启 NFC 以载入 libpmm.so</string>
+    <string name="Pmmtool_root_command_failed">Root 指令失败：%1$s</string>
     <string name="Emulating_common">正在模拟 %1$s...（正常）</string>
     <string name="Emulating_compatible">正在模拟 %1$s...（兼容）</string>
     <string name="mode_compatible">兼容模式</string>

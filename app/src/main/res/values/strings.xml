@@ -26,6 +26,17 @@
     <string name="Pmmtool_work_true">Pmmtool Working!</string>
     <string name="Pmmtool_work_false">Pmmtool Not Working...</string>
     <string name="Pmmtool_work_hook_failed">Hook Failed...</string>
+    <string name="Pmmtool_status_checking">Checking native hook…</string>
+    <string name="Pmmtool_restarting_nfc">Saving setting and restarting NFC…</string>
+    <string name="Pmmtool_hook_disabled">Hook installed; PMm rewriting is off</string>
+    <string name="Pmmtool_hook_no_field">Hook installed; no PMm field found in observed TLVs</string>
+    <string name="Pmmtool_hook_waiting">Hook installed; waiting for PMm configuration</string>
+    <string name="Pmmtool_symbol_waiting">Library loaded; waiting for NFC symbol</string>
+    <string name="Pmmtool_no_logs">No native logs. Check Vector scope and restart NFC.</string>
+    <string name="Pmmtool_native_load_failed">Xposed ran but libpmm.so failed to load. Check the Xposed log.</string>
+    <string name="Pmmtool_native_log_missing">NFC startup hook ran, but JNI_OnLoad was not logged.</string>
+    <string name="Pmmtool_restart_nfc">Xposed hook installed; restart NFC to load libpmm.so.</string>
+    <string name="Pmmtool_root_command_failed">Root command failed: %1$s</string>
     <string name="Emulating_common">Emulating %1$s...(common)</string>
     <string name="Emulating_compatible">Emulating %1$s...(compatible)</string>
     <string name="mode_commmon">Common</string>

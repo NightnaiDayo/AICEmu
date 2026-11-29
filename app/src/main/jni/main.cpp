@@ -1,138 +1,272 @@
-
 #include "main.h"
+
+#include <android/dlext.h>
 #include <dobby.h>
-#include <sys/mman.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+#include <link.h>
+#include <thread>
 
-#define _uintval(p)               reinterpret_cast<uintptr_t>(p)
-#define _ptr(p)                   reinterpret_cast<void *>(p)
-#define _align_up(x, n)           (((x) + ((n) - 1)) & ~((n) - 1))
-#define _align_down(x, n)         ((x) & -(n))
-#define _page_size                4096
-#define _page_align(n)            _align_up(static_cast<uintptr_t>(n), _page_size)
-#define _ptr_align(x)             _ptr(_align_down(reinterpret_cast<uintptr_t>(x), _page_size))
-#define _make_rwx(p, n)           ::mprotect(_ptr_align(p), \
-                                              _page_align(_uintval(p) + n) != _page_align(_uintval(p)) ? _page_align(n) + _page_size : _page_align(n), \
-                                              PROT_READ | PROT_WRITE | PROT_EXEC)
+namespace {
+constexpr char kTag[] = "AICEmu-pmmtool";
+constexpr char kSetConfigSymbol[] = "_Z23nfa_dm_check_set_confighPhb";
+constexpr char kEnableProperty[] = "tmp.AICEmu.loadPmmtool";
+constexpr uint8_t kTargetPmm[8] = {0x00, 0xF1, 0x00, 0x00, 0x00, 0x01, 0x43, 0x00};
 
-char buff[30];
-char pmm_str[30];
-char target_pmm[8] = {0x00, 0xf1, 0x00, 0x00, 0x00, 0x01, 0x43, 0x00};
+using SetConfig = void *(*)(uint8_t, uint8_t *, int);
+using AndroidDlopenExt = void *(*)(const char *, int, const android_dlextinfo *);
 
-void *new_func(u_int8_t tlv_list_len, u_int8_t *p_tlv_list, int app_init) {
+SetConfig originalSetConfig = nullptr;
+AndroidDlopenExt originalAndroidDlopenExt = nullptr;
+std::atomic<bool> hookInstalled{false};
+std::atomic<bool> hookAttemptInProgress{false};
+std::atomic<bool> loaderHookInstalled{false};
+thread_local bool insideAndroidDlopenHook = false;
+void *pinnedNfcLibraryHandle = nullptr;
 
-    // lovely android 10 arm64 :3
-    // read more: https://source.android.com/docs/core/tests/debug/native-crash?hl=zh-cn#xom
-    _make_rwx(p_tlv_list, _page_size);
+bool resolveAndHook(bool verbose);
 
-    bool found = false;
-
-    // if (tlv_list_len == 0x1d) { // hardcoded arg pattern
-    // 40 0a [syscode] [IDm] 53 02 01 00 55 01 01 51 08 [PMm]
-    // if (tlv_list_len == 0x1b) { // another type hardcoded arg pattern
-    // 40 12 [syscode] [IDm] [PMm] 53 02 01 00 55 01 01
-
-        // handmade hexdump
-        //for (int i = 0x0; i < 0x10; ++i)
-        //    sprintf(buff + i * 3, "%02x ", *(char *)(p_tlv_list + i));
-        //__android_log_print(6, "AICEmu-pmmtool", "[%x]: %s", p_tlv_list, buff);
-        //for (int i = 0x0; i < 0x10; ++i)
-        //    sprintf(buff + i * 3, "%02x ", *(char *)(p_tlv_list + 0x10 + i));
-        //__android_log_print(6, "AICEmu-pmmtool", "[%x]: %s", p_tlv_list + 0x10, buff);
-
-        for (int i = 0x0; i < 0x20; ++i) {
-            // i know kinda stupid, but easier to read :(
-            auto type = *(p_tlv_list + i);
-            auto len = *(p_tlv_list + i + 1);
-            auto p_value = p_tlv_list + i + 2;
-
-            // 51 = NFC_PMID_LF_T3T_PMM
-            // 08 = NCI_PARAM_LEN_LF_T3T_PMM
-            // look for 51 08 (set pmm command) for type 0x1d
-            if (type == 0x51 && len == 0x08) {
-                __android_log_print(6, "AICEmu-pmmtool", "hook _Z23nfa_dm_check_set_confighPhb arg0->%x arg1->%x", tlv_list_len, p_tlv_list);
-
-                __android_log_print(6, "AICEmu-pmmtool", "Set Pmm Found... hooking", pmm_str);
-
-                found = true;
-
-                for (int j = 0; j < 8; ++j)
-                    sprintf(pmm_str + j * 3, "%02x ", *(char *)(p_value + j));
-                __android_log_print(6, "AICEmu-pmmtool", "[1] old PMm: %s", pmm_str);
-
-                // set
-                for (int j = 0; j < 8; ++j)
-                    *(char *)(p_value + j) = target_pmm[j];
-
-                for (int j = 0; j < 8; ++j)
-                    sprintf(pmm_str + j * 3, "%02x ", *(char *)(p_value + j));
-                __android_log_print(6, "AICEmu-pmmtool", "[1] new PMm: %s", pmm_str);
-            }
-
-            // look for FF FF FF FF FF FF FF FF (pmm itself)
-            if (*(char *)(p_tlv_list + i) == 0xff && *(char *)(p_tlv_list + i + 1) == 0xff
-                && *(char *)(p_tlv_list + i + 2) == 0xff && *(char *)(p_tlv_list + i + 3) == 0xff
-                && *(char *)(p_tlv_list + i + 4) == 0xff && *(char *)(p_tlv_list + i + 5) == 0xff
-                && *(char *)(p_tlv_list + i + 6) == 0xff && *(char *)(p_tlv_list + i + 7) == 0xff) {
-
-                found = true;
-
-                for (int j = 0; j < 8; ++j)
-                    sprintf(pmm_str + j * 3, "%02x ", *(char *)(p_tlv_list + i  + j));
-                __android_log_print(6, "AICEmu-pmmtool", "[2] old PMm: %s", pmm_str);
-
-                // set
-                for (int j = 0; j < 8; ++j)
-                    *(char *)(p_tlv_list + i + j) = target_pmm[j];
-
-                for (int j = 0; j < 8; ++j)
-                    sprintf(pmm_str + j * 3, "%02x ", *(char *)(p_tlv_list + i + j));
-                __android_log_print(6, "AICEmu-pmmtool", "[2] new PMm: %s", pmm_str);
-            }
-        }
-
-    void *result = old_func(tlv_list_len, p_tlv_list, app_init);
-
-    if (found) {
-        __android_log_print(6, "AICEmu-pmmtool", "hook result -> %x", result);
-
-        // double check?
-        for (int i = 0x0; i < 0x20; ++i) {
-            // i know kinda stupid, but easier to read :(
-            auto type = *(p_tlv_list + i);
-            auto len = *(p_tlv_list + i + 1);
-            auto p_value = p_tlv_list + i + 2;
-
-            // 51 = NFC_PMID_LF_T3T_PMM
-            // 08 = NCI_PARAM_LEN_LF_T3T_PMM
-            // look for 51 08 (set pmm command) for type 0x1d
-            if (type == 0x51 && len == 0x08) {
-                for (int j = 0; j < 8; ++j)
-                    sprintf(pmm_str + j * 3, "%02x ", *(char *)(p_value + j));
-                __android_log_print(6, "AICEmu-pmmtool", "[1] returned Pmm: %s", pmm_str);
-            }
-        }
-
-        if (result != 0)
-            __system_property_set("tmp.AICEmu.pmmtool", "0");
-        else
-            __system_property_set("tmp.AICEmu.pmmtool", "1");
+void logHex(const char *prefix, const uint8_t *data, size_t length) {
+    char text[48 * 3 + 1] = {};
+    const size_t count = std::min(length, static_cast<size_t>(48));
+    for (size_t i = 0; i < count; ++i) {
+        std::snprintf(text + i * 3, sizeof(text) - i * 3, "%02X%s", data[i],
+                      i + 1 == count ? "" : " ");
     }
-
-    return result;
+    __android_log_print(ANDROID_LOG_ERROR, kTag, "%s%s", prefix, text);
 }
 
-jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
-    __android_log_print(6, "AICEmu-pmmtool", "Inside JNI_OnLoad");
-    __system_property_set("tmp.AICEmu.pmmtool", "0");
+bool rewriteEnabled() {
+    char value[PROP_VALUE_MAX] = {};
+    const int length = __system_property_get(kEnableProperty, value);
+    return length > 0 && (std::strcmp(value, "true") == 0 || std::strcmp(value, "1") == 0);
+}
 
-    JNIEnv *env = nullptr;
-    if (vm->GetEnv((void **) &env, JNI_VERSION_1_6) == JNI_OK) {
-        //void *func_addr = DobbySymbolResolver("libnfc-nci.so", "_Z23nfa_dm_check_set_confighPhb");
-        void *func_addr = DobbySymbolResolver(NULL, "_Z23nfa_dm_check_set_confighPhb");
-        __android_log_print(6, "AICEmu-pmmtool", "_Z23nfa_dm_check_set_confighPhb addr->%x", func_addr);
-        DobbyHook(func_addr, (void *) new_func, (void **) &old_func);
-        __android_log_print(6, "AICEmu-pmmtool", "Dobby hooked");
-        return JNI_VERSION_1_6;
+void logPmm(const char *label, const uint8_t value[8]) {
+    char hex[17] = {};
+    for (int i = 0; i < 8; ++i) {
+        std::snprintf(hex + i * 2, sizeof(hex) - i * 2, "%02X", value[i]);
+    }
+    __android_log_print(ANDROID_LOG_ERROR, kTag, "%s%s", label, hex);
+}
+
+void *hookedSetConfig(uint8_t length, uint8_t *tlv, int appInit) {
+    char prefix[80] = {};
+    std::snprintf(prefix, sizeof(prefix), "set_config len=%u init=%d: ", length, appInit);
+    if (tlv == nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "%snull TLV", prefix);
+        return originalSetConfig == nullptr ? nullptr : originalSetConfig(length, tlv, appInit);
+    }
+    logHex(prefix, tlv, length);
+
+    struct Match {
+        size_t offset;
+        const char *kind;
+    } matches[128] = {};
+    size_t matchCount = 0;
+    size_t offset = 0;
+
+    while (offset + 2 <= length) {
+        const uint8_t type = tlv[offset];
+        const uint8_t valueLength = tlv[offset + 1];
+        const size_t valueOffset = offset + 2;
+        if (valueOffset + valueLength > length) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                "Malformed TLV offset=%zu type=%02X len=%u remaining=%u", offset, type,
+                valueLength, static_cast<unsigned>(length - valueOffset));
+            break;
+        }
+
+        if (type == 0x51 && valueLength == 8 &&
+            matchCount < sizeof(matches) / sizeof(matches[0])) {
+            matches[matchCount++] = {valueOffset, "TLV 51/08"};
+        }
+
+        // Vendor layout: 40 12 [system code:2][IDm:8][PMm:8] 53 02 01 00 55 01 01
+        if (type == 0x40 && valueLength == 0x12) {
+            const size_t pmmOffset = valueOffset + 10;
+            const size_t trailerOffset = valueOffset + valueLength;
+            const uint8_t expectedTrailer[7] = {0x53, 0x02, 0x01, 0x00, 0x55, 0x01, 0x01};
+            if (pmmOffset + sizeof(kTargetPmm) <= trailerOffset &&
+                trailerOffset + sizeof(expectedTrailer) <= length &&
+                std::memcmp(tlv + trailerOffset, expectedTrailer, sizeof(expectedTrailer)) == 0 &&
+                matchCount < sizeof(matches) / sizeof(matches[0])) {
+                matches[matchCount++] = {pmmOffset, "fixed 40/12"};
+            }
+        }
+        offset = valueOffset + valueLength;
+    }
+
+    uint8_t patchedTlv[256] = {};
+    uint8_t *forwardedTlv = tlv;
+    if (matchCount > 0 && rewriteEnabled()) {
+        std::memcpy(patchedTlv, tlv, length);
+        for (size_t i = 0; i < matchCount; ++i) {
+            uint8_t previous[8] = {};
+            std::memcpy(previous, patchedTlv + matches[i].offset, sizeof(previous));
+            std::memcpy(patchedTlv + matches[i].offset, kTargetPmm, sizeof(kTargetPmm));
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "Set Pmm Found (%s)", matches[i].kind);
+            logPmm("old PMm=", previous);
+            logPmm("new PMm=", kTargetPmm);
+        }
+        forwardedTlv = patchedTlv;
+    } else if (matchCount > 0) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag,
+            "PMm field found, but %s is disabled", kEnableProperty);
+    } else {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "No supported PMm field found");
+    }
+
+    if (originalSetConfig == nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Original set_config function is null");
+        return nullptr;
+    }
+    return originalSetConfig(length, forwardedTlv, appInit);
+}
+
+int searchNfcModules(dl_phdr_info *info, size_t, void *opaque) {
+    auto **result = static_cast<void **>(opaque);
+    const char *path = info->dlpi_name;
+    if (path == nullptr || path[0] == '\0' || std::strstr(path, "nfc") == nullptr) return 0;
+    void *address = DobbySymbolResolver(path, kSetConfigSymbol);
+    if (address != nullptr) {
+        *result = address;
+        return 1;
+    }
+    const char *baseName = std::strrchr(path, '/');
+    address = DobbySymbolResolver(baseName == nullptr ? path : baseName + 1, kSetConfigSymbol);
+    if (address != nullptr) {
+        *result = address;
+        return 1;
     }
     return 0;
+}
+
+void *resolveTargetSymbol(bool verbose) {
+    void *address = DobbySymbolResolver(nullptr, kSetConfigSymbol);
+    if (address != nullptr) return address;
+
+    if (verbose) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag,
+            "DobbySymbolResolver could not resolve %s globally", kSetConfigSymbol);
+    }
+
+    void *handle = dlopen("libnfc-nci.so", RTLD_NOW | RTLD_NOLOAD);
+    if (handle != nullptr) {
+        address = dlsym(handle, kSetConfigSymbol);
+        if (address != nullptr) {
+            pinnedNfcLibraryHandle = handle;
+            if (verbose) {
+                __android_log_print(ANDROID_LOG_ERROR, kTag,
+                    "dlsym(libnfc-nci.so, %s) resolved at %p", kSetConfigSymbol, address);
+            }
+            return address;
+        }
+        dlclose(handle);
+        if (verbose) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                "dlsym(libnfc-nci.so, %s) failed", kSetConfigSymbol);
+        }
+    } else if (verbose) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "dlopen(libnfc-nci.so) failed: %s", dlerror());
+    }
+
+    dl_iterate_phdr(searchNfcModules, &address);
+    return address;
+}
+
+bool resolveAndHook(bool verbose) {
+    if (hookInstalled.load()) return true;
+    bool expected = false;
+    if (!hookAttemptInProgress.compare_exchange_strong(expected, true)) return false;
+    struct AttemptGuard {
+        std::atomic<bool> &active;
+        ~AttemptGuard() { active.store(false); }
+    } guard{hookAttemptInProgress};
+
+    void *address = resolveTargetSymbol(verbose);
+    if (address == nullptr) return false;
+    __android_log_print(ANDROID_LOG_ERROR, kTag, "Target %s at %p", kSetConfigSymbol, address);
+
+    const int status = DobbyHook(address, reinterpret_cast<dobby_dummy_func_t>(hookedSetConfig),
+        reinterpret_cast<dobby_dummy_func_t *>(&originalSetConfig));
+    __android_log_print(ANDROID_LOG_ERROR, kTag,
+        "DobbyHook status=%d original=%p", status, reinterpret_cast<void *>(originalSetConfig));
+    if (status == 0 && originalSetConfig != nullptr) {
+        hookInstalled.store(true);
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Native set_config hook installed");
+        return true;
+    }
+    __android_log_print(ANDROID_LOG_ERROR, kTag, "DobbyHook failed");
+    return false;
+}
+
+void *hookedAndroidDlopenExt(const char *filename, int flags, const android_dlextinfo *extinfo) {
+    if (originalAndroidDlopenExt == nullptr) return nullptr;
+    if (insideAndroidDlopenHook) return originalAndroidDlopenExt(filename, flags, extinfo);
+
+    insideAndroidDlopenHook = true;
+    void *handle = originalAndroidDlopenExt(filename, flags, extinfo);
+    if (filename != nullptr && std::strstr(filename, "nfc") != nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "NFC library loaded: %s", filename);
+        resolveAndHook(true);
+    }
+    insideAndroidDlopenHook = false;
+    return handle;
+}
+
+bool installLoaderHook() {
+    if (loaderHookInstalled.load()) return true;
+    void *address = DobbySymbolResolver(nullptr, "android_dlopen_ext");
+    if (address == nullptr) {
+        void *handle = dlopen("libdl.so", RTLD_NOW);
+        if (handle != nullptr) address = dlsym(handle, "android_dlopen_ext");
+    }
+    if (address == nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag,
+            "Could not resolve android_dlopen_ext; retry loop remains active");
+        return false;
+    }
+
+    const int status = DobbyHook(address, reinterpret_cast<dobby_dummy_func_t>(hookedAndroidDlopenExt),
+        reinterpret_cast<dobby_dummy_func_t *>(&originalAndroidDlopenExt));
+    __android_log_print(ANDROID_LOG_ERROR, kTag,
+        "android_dlopen_ext hook status=%d original=%p", status,
+        reinterpret_cast<void *>(originalAndroidDlopenExt));
+    if (status == 0 && originalAndroidDlopenExt != nullptr) {
+        loaderHookInstalled.store(true);
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
+    __android_log_print(ANDROID_LOG_ERROR, kTag, "JNI_OnLoad entered");
+    JNIEnv *env = nullptr;
+    if (vm == nullptr || vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "JNI_OnLoad could not get JNIEnv");
+        return JNI_ERR;
+    }
+
+    if (!resolveAndHook(true)) {
+        installLoaderHook();
+        std::thread([] {
+            for (int attempt = 0; attempt < 200 && !hookInstalled.load(); ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                resolveAndHook(false);
+            }
+            if (!hookInstalled.load()) {
+                __android_log_print(ANDROID_LOG_ERROR, kTag,
+                    "Target symbol was not hooked within 10 seconds");
+            }
+        }).detach();
+    }
+    return JNI_VERSION_1_6;
 }

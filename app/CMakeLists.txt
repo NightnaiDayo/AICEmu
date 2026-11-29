@@ -23,10 +23,16 @@ find_library(
         log
 )
 
+find_library(
+        dl-lib
+        dl
+)
+
 find_library(android-lib android)
 target_link_libraries(
         pmm
         local_dobby
         ${log-lib}
+        ${dl-lib}
         ${android-lib}
 )
